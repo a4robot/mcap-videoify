@@ -5,6 +5,7 @@ use image::imageops::FilterType;
 use memmap::Mmap;
 use openh264::encoder::{Encoder, EncoderConfig};
 use openh264::formats::YUVBuffer;
+use rav1e::prelude as av1;
 use protobuf::descriptor::FileDescriptorSet;
 use protobuf::reflect::FileDescriptor;
 use protobuf::Message;
@@ -18,6 +19,7 @@ use std::{env, fs};
 use std::process;
 use byteorder::{LittleEndian, ReadBytesExt};
 use std::io::Read;
+use num_cpus;
 
 mod foxglove {
     include!(concat!(env!("OUT_DIR"), "/generated_protos/mod.rs"));
@@ -28,17 +30,26 @@ fn map_mcap<P: AsRef<Utf8Path>>(p: P) -> Result<Mmap> {
     unsafe { Mmap::map(&fd) }.context("Couldn't map MCAP file")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Codec { H264, AV1 }
+
 struct CliArgs {
     input: String,
     output: String,
     bitrate_bps: u32,
     topics: Option<Vec<String>>,
     max_area: u64,
+    codec: Codec,
+    av1_quantizer: usize,
+    av1_speed: usize,
+    fps: u32,
+    keyint: Option<u64>,
+    threads: Option<usize>,
 }
 
 fn print_usage(program: &str) {
     println!(
-        "Usage:\n  {prog} <input.mcap> [options]\n\nOptions:\n  -o, --output <file>       Output MCAP (default: compressed_video.mcap)\n  -b, --bitrate <bps>       H.264 bitrate for re-encode (default: 10000000)\n  -t, --topic <name[,..]>   Process only these topic(s)\n  -A, --max-area <pixels>   Limit WxH for encoder; downscale if larger (default: 9437184)\n  -h, --help                Show this help\n",
+        "Usage:\n  {prog} <input.mcap> [options]\n\nOptions:\n  -o, --output <file>       Output MCAP (default: compressed_video.mcap)\n  -b, --bitrate <bps>       H.264 bitrate for re-encode (default: 10000000)\n  -t, --topic <name[,..]>   Process only these topic(s)\n  -A, --max-area <pixels>   Limit WxH for encoder; downscale if larger (default: 9437184)\n      --codec <h264|av1>    Output codec (default: h264; av1 is experimental)\n      --av1-quantizer <q>   AV1 quality 0-255 (default: 100; lower=better)\n      --av1-speed <0..10>   AV1 speed preset (default: 6; lower=slower/better)\n      --fps <n>             AV1 nominal fps (time_base=1/fps) (default: 30)\n      --keyint <n>          AV1 max keyframe interval\n      --threads <n>         AV1 threads (default: CPU cores)\n  -h, --help                Show this help\n",
         prog = program
     );
 }
@@ -56,6 +67,12 @@ fn parse_args() -> Result<CliArgs> {
     let mut input: Option<String> = None;
     let mut topics: Option<Vec<String>> = None;
     let mut max_area: u64 = 9_437_184; // ~3072x3072 OpenH264 limit
+    let mut codec = Codec::H264;
+    let mut av1_quantizer: usize = 100; // 0 best quality .. 255 worst
+    let mut av1_speed: usize = 6; // 0 slow/best .. 10 fast/worst
+    let mut fps: u32 = 30;
+    let mut keyint: Option<u64> = None;
+    let mut threads: Option<usize> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -86,6 +103,39 @@ fn parse_args() -> Result<CliArgs> {
                 max_area = args[i].parse().with_context(|| format!("Invalid --max-area: {}", args[i]))?;
                 if max_area < 4 { anyhow::bail!("--max-area too small"); }
             }
+            "--codec" => {
+                i += 1; if i >= args.len() { anyhow::bail!("Missing value for --codec"); }
+                match args[i].to_lowercase().as_str() {
+                    "h264" => codec = Codec::H264,
+                    "av1" => codec = Codec::AV1,
+                    other => anyhow::bail!(format!("Unsupported codec: {}", other)),
+                }
+            }
+            "--av1-quantizer" => {
+                i += 1; if i >= args.len() { anyhow::bail!("Missing value for --av1-quantizer"); }
+                av1_quantizer = args[i].parse().with_context(|| format!("Invalid --av1-quantizer: {}", args[i]))?;
+            }
+            "--av1-speed" => {
+                i += 1; if i >= args.len() { anyhow::bail!("Missing value for --av1-speed"); }
+                av1_speed = args[i].parse().with_context(|| format!("Invalid --av1-speed: {}", args[i]))?;
+            }
+            "--fps" => {
+                i += 1; if i >= args.len() { anyhow::bail!("Missing value for --fps"); }
+                let v: u64 = args[i].parse().with_context(|| format!("Invalid --fps: {}", args[i]))?;
+                fps = u32::try_from(v).context("--fps too large")?;
+                if fps == 0 { anyhow::bail!("--fps must be > 0"); }
+            }
+            "--keyint" => {
+                i += 1; if i >= args.len() { anyhow::bail!("Missing value for --keyint"); }
+                let v: u64 = args[i].parse().with_context(|| format!("Invalid --keyint: {}", args[i]))?;
+                if v == 0 { anyhow::bail!("--keyint must be > 0"); }
+                keyint = Some(v);
+            }
+            "--threads" => {
+                i += 1; if i >= args.len() { anyhow::bail!("Missing value for --threads"); }
+                let v: u64 = args[i].parse().with_context(|| format!("Invalid --threads: {}", args[i]))?;
+                threads = Some(usize::try_from(v).context("--threads too large")?);
+            }
             s if s == "-h" || s == "--help" => {
                 print_usage(env::args().next().as_deref().unwrap_or("mcap-videoify"));
                 process::exit(0);
@@ -104,7 +154,7 @@ fn parse_args() -> Result<CliArgs> {
     }
     let input = input.unwrap();
 
-    Ok(CliArgs { input, output, bitrate_bps, topics, max_area })
+    Ok(CliArgs { input, output, bitrate_bps, topics, max_area, codec, av1_quantizer, av1_speed, fps, keyint, threads })
 }
 
 fn read_it() -> Result<()> {
@@ -132,7 +182,46 @@ fn read_it() -> Result<()> {
     // Map of topic -> channel for the topic
     let mut topic_channels: HashMap<String, mcap::Channel> = HashMap::new();
 
-    let mut encoders_by_topic: HashMap<String, (Encoder, u32, u32)> = HashMap::new();
+    enum AnyEncoder {
+        H264 { enc: Encoder, w: u32, h: u32 },
+        AV1 { ctx: av1::Context<u8>, w: u32, h: u32 },
+    }
+    let mut encoders_by_topic: HashMap<String, AnyEncoder> = HashMap::new();
+
+    fn rgb_to_i420(rgb: &image::RgbImage) -> (Vec<u8>, Vec<u8>, Vec<u8>, usize, usize) {
+        let w = rgb.width() as usize;
+        let h = rgb.height() as usize;
+        let mut y = vec![0u8; w * h];
+        let mut u = vec![0u8; (w/2) * (h/2)];
+        let mut v = vec![0u8; (w/2) * (h/2)];
+        for j in 0..h {
+            for i in 0..w {
+                let p = rgb.get_pixel(i as u32, j as u32);
+                let r = p[0] as f32; let g = p[1] as f32; let b = p[2] as f32;
+                let yy = (0.299*r + 0.587*g + 0.114*b).round().clamp(0.0, 255.0) as u8;
+                y[j*w + i] = yy;
+            }
+        }
+        for j in (0..h).step_by(2) {
+            for i in (0..w).step_by(2) {
+                let mut sum_u = 0f32; let mut sum_v = 0f32; let mut cnt = 0f32;
+                for dj in 0..2 { for di in 0..2 {
+                    if j+dj < h && i+di < w {
+                        let p = rgb.get_pixel((i+di) as u32, (j+dj) as u32);
+                        let r = p[0] as f32; let g = p[1] as f32; let b = p[2] as f32;
+                        let uu = -0.168736*r - 0.331264*g + 0.5*b + 128.0;
+                        let vv = 0.5*r - 0.418688*g - 0.081312*b + 128.0;
+                        sum_u += uu; sum_v += vv; cnt += 1.0;
+                    }
+                }}
+                let uu = (sum_u / cnt).round().clamp(0.0, 255.0) as u8;
+                let vv = (sum_v / cnt).round().clamp(0.0, 255.0) as u8;
+                let si = (j/2) * (w/2) + (i/2);
+                u[si] = uu; v[si] = vv;
+            }
+        }
+        (y, u, v, w, h)
+    }
 
     let mut video_mcap = mcap::Writer::new(BufWriter::new(
         File::create(&cli.output).unwrap(),
@@ -218,10 +307,30 @@ fn read_it() -> Result<()> {
                     let mut th = th.max(2.0) as u32 & !1;
                     if tw == 0 { tw = 2; }
                     if th == 0 { th = 2; }
-                    // Create encoder and cache
-                    let enc = Encoder::with_config(EncoderConfig::new(tw, th).set_bitrate_bps(cli.bitrate_bps)).unwrap();
-                    encoders_by_topic.insert(topic.clone(), (enc, tw, th));
-                    (tw, th)
+                // Create encoder and cache
+                match cli.codec {
+                    Codec::H264 => {
+                        let enc = Encoder::with_config(EncoderConfig::new(tw, th).set_bitrate_bps(cli.bitrate_bps)).unwrap();
+                        encoders_by_topic.insert(topic.clone(), AnyEncoder::H264 { enc, w: tw, h: th });
+                    }
+                    Codec::AV1 => {
+                        let mut enc_cfg = av1::EncoderConfig::with_speed_preset((cli.av1_speed as u8).min(10));
+                        enc_cfg.width = tw as usize;
+                        enc_cfg.height = th as usize;
+                        enc_cfg.time_base = av1::Rational { num: 1, den: cli.fps as u64 };
+                        enc_cfg.bit_depth = 8;
+                        enc_cfg.chroma_sampling = av1::ChromaSampling::Cs420;
+                        enc_cfg.low_latency = true;
+                        enc_cfg.quantizer = cli.av1_quantizer;
+                        if let Some(k) = cli.keyint { enc_cfg.set_key_frame_interval(1, k); }
+                        let mut cfg = av1::Config::default().with_encoder_config(enc_cfg);
+                        let threads = cli.threads.unwrap_or_else(|| num_cpus::get());
+                        if threads > 0 { cfg = cfg.with_threads(threads); }
+                        let ctx = cfg.new_context().unwrap();
+                        encoders_by_topic.insert(topic.clone(), AnyEncoder::AV1 { ctx, w: tw, h: th });
+                    }
+                }
+                (tw, th)
                 };
 
                 if img.width() != enc_w || img.height() != enc_h {
@@ -231,11 +340,33 @@ fn read_it() -> Result<()> {
                 let width = usize::try_from(rgb8.width()).unwrap();
                 let height = usize::try_from(rgb8.height()).unwrap();
 
-                let (enc, _w, _h) = encoders_by_topic.get_mut(&topic).unwrap();
-                let yuv = YUVBuffer::with_rgb(width, height, &rgb8);
-                let bitstream = enc.encode(&yuv).unwrap();
-                out_format = "h264".to_string();
-                out_bytes_vec = Some(bitstream.to_vec());
+                match encoders_by_topic.get_mut(&topic).unwrap() {
+                    AnyEncoder::H264 { enc, .. } => {
+                        let yuv = YUVBuffer::with_rgb(width, height, &rgb8);
+                        let bitstream = enc.encode(&yuv).unwrap();
+                        out_format = "h264".to_string();
+                        out_bytes_vec = Some(bitstream.to_vec());
+                    }
+                    AnyEncoder::AV1 { ctx, .. } => {
+                        let (y, u, v, w, _h) = rgb_to_i420(&rgb8);
+                        let mut frame = ctx.new_frame();
+                        frame.planes[0].copy_from_raw_u8(&y, w, 1);
+                        frame.planes[1].copy_from_raw_u8(&u, w/2, 1);
+                        frame.planes[2].copy_from_raw_u8(&v, w/2, 1);
+                        ctx.send_frame(frame).unwrap();
+                        let mut out = Vec::new();
+                        loop {
+                            match ctx.receive_packet() {
+                                Ok(pkt) => { out.extend_from_slice(&pkt.data); break; }
+                                Err(av1::EncoderStatus::NeedMoreData) => { break; }
+                                Err(av1::EncoderStatus::EnoughData) => { continue; }
+                                Err(_) => { break; }
+                            }
+                        }
+                        out_format = "av1".to_string();
+                        out_bytes_vec = Some(out);
+                    }
+                }
             }
 
             let mut out_msg = foxglove::CompressedVideo::CompressedVideo::new();
@@ -309,7 +440,7 @@ fn read_it() -> Result<()> {
         out_msg.timestamp.mut_or_insert_default().nanos = nsecs;
         out_msg.frame_id = frame_id_ros;
 
-        if fmt.eq_ignore_ascii_case("h264") {
+        if fmt.eq_ignore_ascii_case("h264") && cli.codec == Codec::H264 {
             out_msg.format = "h264".to_string();
             out_msg.data = img_buf;
         } else {
@@ -334,8 +465,28 @@ fn read_it() -> Result<()> {
                 let mut th = th.max(2.0) as u32 & !1;
                 if tw == 0 { tw = 2; }
                 if th == 0 { th = 2; }
-                let enc = Encoder::with_config(EncoderConfig::new(tw, th).set_bitrate_bps(cli.bitrate_bps)).unwrap();
-                encoders_by_topic.insert(topic.clone(), (enc, tw, th));
+                match cli.codec {
+                    Codec::H264 => {
+                        let enc = Encoder::with_config(EncoderConfig::new(tw, th).set_bitrate_bps(cli.bitrate_bps)).unwrap();
+                        encoders_by_topic.insert(topic.clone(), AnyEncoder::H264 { enc, w: tw, h: th });
+                    }
+                    Codec::AV1 => {
+                        let mut enc_cfg = av1::EncoderConfig::with_speed_preset((cli.av1_speed as u8).min(10));
+                        enc_cfg.width = tw as usize;
+                        enc_cfg.height = th as usize;
+                        enc_cfg.time_base = av1::Rational { num: 1, den: cli.fps as u64 };
+                        enc_cfg.bit_depth = 8;
+                        enc_cfg.chroma_sampling = av1::ChromaSampling::Cs420;
+                        enc_cfg.low_latency = true;
+                        enc_cfg.quantizer = cli.av1_quantizer;
+                        if let Some(k) = cli.keyint { enc_cfg.set_key_frame_interval(1, k); }
+                        let mut cfg = av1::Config::default().with_encoder_config(enc_cfg);
+                        let threads = cli.threads.unwrap_or_else(|| num_cpus::get());
+                        if threads > 0 { cfg = cfg.with_threads(threads); }
+                        let ctx = cfg.new_context().unwrap();
+                        encoders_by_topic.insert(topic.clone(), AnyEncoder::AV1 { ctx, w: tw, h: th });
+                    }
+                }
                 (tw, th)
             };
 
@@ -345,11 +496,33 @@ fn read_it() -> Result<()> {
             let rgb8 = img.to_rgb8();
             let width = usize::try_from(rgb8.width()).unwrap();
             let height = usize::try_from(rgb8.height()).unwrap();
-            let (enc, _w, _h) = encoders_by_topic.get_mut(&topic).unwrap();
-            let yuv = YUVBuffer::with_rgb(width, height, &rgb8);
-            let bitstream = enc.encode(&yuv).unwrap();
-            out_msg.format = "h264".to_string();
-            out_msg.data = bitstream.to_vec();
+            match encoders_by_topic.get_mut(&topic).unwrap() {
+                AnyEncoder::H264 { enc, .. } => {
+                    let yuv = YUVBuffer::with_rgb(width, height, &rgb8);
+                    let bitstream = enc.encode(&yuv).unwrap();
+                    out_msg.format = "h264".to_string();
+                    out_msg.data = bitstream.to_vec();
+                }
+                AnyEncoder::AV1 { ctx, .. } => {
+                    let (y, u, v, w, _h) = rgb_to_i420(&rgb8);
+                    let mut frame = ctx.new_frame();
+                    frame.planes[0].copy_from_raw_u8(&y, w, 1);
+                    frame.planes[1].copy_from_raw_u8(&u, w/2, 1);
+                    frame.planes[2].copy_from_raw_u8(&v, w/2, 1);
+                    ctx.send_frame(frame).unwrap();
+                    let mut out = Vec::new();
+                    loop {
+                        match ctx.receive_packet() {
+                            Ok(pkt) => { out.extend_from_slice(&pkt.data); break; }
+                            Err(av1::EncoderStatus::NeedMoreData) => { break; }
+                            Err(av1::EncoderStatus::EnoughData) => { continue; }
+                            Err(_) => { break; }
+                        }
+                    }
+                    out_msg.format = "av1".to_string();
+                    out_msg.data = out;
+                }
+            }
         }
 
         let out_bytes: Vec<u8> = out_msg.write_to_bytes().unwrap();
