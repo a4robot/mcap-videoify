@@ -16,6 +16,8 @@ use std::io::Cursor;
 use std::sync::Arc;
 use std::{env, fs};
 use std::process;
+use byteorder::{LittleEndian, ReadBytesExt};
+use std::io::Read;
 
 mod foxglove {
     include!(concat!(env!("OUT_DIR"), "/generated_protos/mod.rs"));
@@ -147,96 +149,96 @@ fn read_it() -> Result<()> {
             if !list.iter().any(|t| t == &ch.topic) { continue; }
         }
 
-        if schema.name.ne("foxglove.CompressedImage") || schema.encoding.ne("protobuf") {
+        if schema.name.ne("foxglove.CompressedImage") && schema.name.ne("sensor_msgs/CompressedImage") {
             continue;
         }
 
-        let set_proto = FileDescriptorSet::parse_from_bytes(&schema.data)?;
-        let descriptors = FileDescriptor::new_dynamic_fds(set_proto.file, &[]).unwrap();
-
-        // fixme - why index 1?
-        let msg = descriptors[1]
-            .message_by_full_name(".foxglove.CompressedImage")
-            .unwrap();
-
-        let parsed = msg.parse_from_bytes(&full_message.data)?;
+        // foxglove.CompressedImage (protobuf)
+        if schema.name == "foxglove.CompressedImage" {
+            if schema.encoding != "protobuf" { continue; }
+            let set_proto = FileDescriptorSet::parse_from_bytes(&schema.data)?;
+            let descriptors = FileDescriptor::new_dynamic_fds(set_proto.file, &[]).unwrap();
+            // fixme - why index 1?
+            let msg = descriptors[1]
+                .message_by_full_name(".foxglove.CompressedImage")
+                .unwrap();
+            let parsed = msg.parse_from_bytes(&full_message.data)?;
 
         println!("{:?}", msg);
-        let timestamp = msg
+            let timestamp = msg
             .field_by_name("timestamp")
             .unwrap()
             .get_singular_field_or_default(parsed.as_ref());
 
-        let frame_id = msg
+            let frame_id = msg
             .field_by_name("frame_id")
             .unwrap()
             .get_singular_field_or_default(parsed.as_ref());
 
-        let data = msg
+            let data = msg
             .field_by_name("data")
             .unwrap()
             .get_singular_field_or_default(parsed.as_ref());
         // Optional: input format field
-        let input_format = msg
+            let input_format = msg
             .field_by_name("format")
             .and_then(|f| Some(f.get_singular_field_or_default(parsed.as_ref()).to_string()))
             .unwrap_or_default();
+            let topic = std::format!("{topic}_video", topic = ch.topic);
 
-        let topic = std::format!("{topic}_video", topic = ch.topic);
+            let mut out_format = String::new();
+            let mut out_bytes_vec: Option<Vec<u8>> = None;
 
-        let mut out_format = String::new();
-        let mut out_bytes_vec: Option<Vec<u8>> = None;
-
-        if input_format.eq_ignore_ascii_case("h264") {
-            // Pass-through H.264
-            out_format = "h264".to_string();
-            out_bytes_vec = Some(data.to_bytes().unwrap().to_vec());
-        } else {
-            // Decode image and (optionally) downscale
-            let reader = ImageReader::new(Cursor::new(data.to_bytes().unwrap()))
-                .with_guessed_format()
-                .expect("Cursor io never fails");
-            let mut img = reader.decode()?;
-
-            // Decide encoder dimensions (per-topic, first frame defines size)
-            let (enc_w, enc_h) = if let Some((_enc, w, h)) = encoders_by_topic.get(&topic) {
-                (*w, *h)
+            if input_format.eq_ignore_ascii_case("h264") {
+                // Pass-through H.264
+                out_format = "h264".to_string();
+                out_bytes_vec = Some(data.to_bytes().unwrap().to_vec());
             } else {
-                let (sw, sh) = (img.width(), img.height());
-                let mut tw = sw as f64;
-                let mut th = sh as f64;
-                let area = (sw as u64) * (sh as u64);
-                if area > cli.max_area {
-                    let scale = (cli.max_area as f64 / area as f64).sqrt();
-                    tw = (tw * scale).floor();
-                    th = (th * scale).floor();
+                // Decode image and (optionally) downscale
+                let reader = ImageReader::new(Cursor::new(data.to_bytes().unwrap()))
+                    .with_guessed_format()
+                    .expect("Cursor io never fails");
+                let mut img = reader.decode()?;
+
+                // Decide encoder dimensions (per-topic, first frame defines size)
+                let (enc_w, enc_h) = if let Some((_enc, w, h)) = encoders_by_topic.get(&topic) {
+                    (*w, *h)
+                } else {
+                    let (sw, sh) = (img.width(), img.height());
+                    let mut tw = sw as f64;
+                    let mut th = sh as f64;
+                    let area = (sw as u64) * (sh as u64);
+                    if area > cli.max_area {
+                        let scale = (cli.max_area as f64 / area as f64).sqrt();
+                        tw = (tw * scale).floor();
+                        th = (th * scale).floor();
+                    }
+                    // Even dimensions for YUV420
+                    let mut tw = tw.max(2.0) as u32 & !1;
+                    let mut th = th.max(2.0) as u32 & !1;
+                    if tw == 0 { tw = 2; }
+                    if th == 0 { th = 2; }
+                    // Create encoder and cache
+                    let enc = Encoder::with_config(EncoderConfig::new(tw, th).set_bitrate_bps(cli.bitrate_bps)).unwrap();
+                    encoders_by_topic.insert(topic.clone(), (enc, tw, th));
+                    (tw, th)
+                };
+
+                if img.width() != enc_w || img.height() != enc_h {
+                    img = img.resize_exact(enc_w, enc_h, FilterType::Lanczos3);
                 }
-                // Even dimensions for YUV420
-                let mut tw = tw.max(2.0) as u32 & !1;
-                let mut th = th.max(2.0) as u32 & !1;
-                if tw == 0 { tw = 2; }
-                if th == 0 { th = 2; }
-                // Create encoder and cache
-                let enc = Encoder::with_config(EncoderConfig::new(tw, th).set_bitrate_bps(cli.bitrate_bps)).unwrap();
-                encoders_by_topic.insert(topic.clone(), (enc, tw, th));
-                (tw, th)
-            };
+                let rgb8 = img.to_rgb8();
+                let width = usize::try_from(rgb8.width()).unwrap();
+                let height = usize::try_from(rgb8.height()).unwrap();
 
-            if img.width() != enc_w || img.height() != enc_h {
-                img = img.resize_exact(enc_w, enc_h, FilterType::Lanczos3);
+                let (enc, _w, _h) = encoders_by_topic.get_mut(&topic).unwrap();
+                let yuv = YUVBuffer::with_rgb(width, height, &rgb8);
+                let bitstream = enc.encode(&yuv).unwrap();
+                out_format = "h264".to_string();
+                out_bytes_vec = Some(bitstream.to_vec());
             }
-            let rgb8 = img.to_rgb8();
-            let width = usize::try_from(rgb8.width()).unwrap();
-            let height = usize::try_from(rgb8.height()).unwrap();
 
-            let (enc, _w, _h) = encoders_by_topic.get_mut(&topic).unwrap();
-            let yuv = YUVBuffer::with_rgb(width, height, &rgb8);
-            let bitstream = enc.encode(&yuv).unwrap();
-            out_format = "h264".to_string();
-            out_bytes_vec = Some(bitstream.to_vec());
-        }
-
-        let mut out_msg = foxglove::CompressedVideo::CompressedVideo::new();
+            let mut out_msg = foxglove::CompressedVideo::CompressedVideo::new();
 
         let bytes = timestamp
             .to_message()
@@ -249,12 +251,108 @@ fn read_it() -> Result<()> {
         out_msg.timestamp.mut_or_insert_default().seconds = time.seconds;
         out_msg.timestamp.mut_or_insert_default().nanos = time.nanos;
 
-        out_msg.frame_id = frame_id.to_string();
-        out_msg.format = out_format;
-        out_msg.data = out_bytes_vec.unwrap_or_default();
+            out_msg.frame_id = frame_id.to_string();
+            out_msg.format = out_format;
+            out_msg.data = out_bytes_vec.unwrap_or_default();
 
         let out_bytes: Vec<u8> = out_msg.write_to_bytes().unwrap();
 
+            let channel = topic_channels.entry(topic.clone()).or_insert_with_key(|key| {
+                let new_channel = mcap::Channel {
+                    schema: Some(Arc::new(compressed_video_schema.to_owned())),
+                    topic: key.to_string(),
+                    message_encoding: "protobuf".to_string(),
+                    metadata: std::collections::BTreeMap::new(),
+                };
+
+                video_mcap
+                    .add_channel(&new_channel)
+                    .expect("Couldn't write channel");
+
+                return new_channel;
+            });
+
+            let message = mcap::Message {
+                channel: Arc::new(channel.to_owned()),
+                data: Cow::from(out_bytes),
+                log_time: full_message.log_time,
+                publish_time: full_message.publish_time,
+                sequence: full_message.sequence,
+            };
+
+            if out_msg.data.len() > 0 { video_mcap.write(&message).unwrap(); }
+            continue;
+        }
+
+        // sensor_msgs/CompressedImage (ROS1)
+        if !(schema.encoding == "ros1msg" && ch.message_encoding == "ros1") { continue; }
+
+        let mut cur = Cursor::new(&full_message.data);
+        let _seq = cur.read_u32::<LittleEndian>()?;
+        let secs = cur.read_u32::<LittleEndian>()? as i64;
+        let nsecs = cur.read_u32::<LittleEndian>()? as i32;
+        let frame_len = cur.read_u32::<LittleEndian>()? as usize;
+        let mut frame_buf = vec![0u8; frame_len];
+        cur.read_exact(&mut frame_buf)?;
+        let frame_id_ros = String::from_utf8_lossy(&frame_buf).to_string();
+        let fmt_len = cur.read_u32::<LittleEndian>()? as usize;
+        let mut fmt_buf = vec![0u8; fmt_len];
+        cur.read_exact(&mut fmt_buf)?;
+        let fmt = String::from_utf8_lossy(&fmt_buf).to_string();
+        let data_len = cur.read_u32::<LittleEndian>()? as usize;
+        let mut img_buf = vec![0u8; data_len];
+        cur.read_exact(&mut img_buf)?;
+
+        let topic = std::format!("{topic}_video", topic = ch.topic);
+        let mut out_msg = foxglove::CompressedVideo::CompressedVideo::new();
+        out_msg.timestamp.mut_or_insert_default().seconds = secs;
+        out_msg.timestamp.mut_or_insert_default().nanos = nsecs;
+        out_msg.frame_id = frame_id_ros;
+
+        if fmt.eq_ignore_ascii_case("h264") {
+            out_msg.format = "h264".to_string();
+            out_msg.data = img_buf;
+        } else {
+            let reader = ImageReader::new(Cursor::new(&img_buf))
+                .with_guessed_format()
+                .expect("Cursor io never fails");
+            let mut img = reader.decode()?;
+
+            let (enc_w, enc_h) = if let Some((_enc, w, h)) = encoders_by_topic.get(&topic) {
+                (*w, *h)
+            } else {
+                let (sw, sh) = (img.width(), img.height());
+                let mut tw = sw as f64;
+                let mut th = sh as f64;
+                let area = (sw as u64) * (sh as u64);
+                if area > cli.max_area {
+                    let scale = (cli.max_area as f64 / area as f64).sqrt();
+                    tw = (tw * scale).floor();
+                    th = (th * scale).floor();
+                }
+                let mut tw = tw.max(2.0) as u32 & !1;
+                let mut th = th.max(2.0) as u32 & !1;
+                if tw == 0 { tw = 2; }
+                if th == 0 { th = 2; }
+                let enc = Encoder::with_config(EncoderConfig::new(tw, th).set_bitrate_bps(cli.bitrate_bps)).unwrap();
+                encoders_by_topic.insert(topic.clone(), (enc, tw, th));
+                (tw, th)
+            };
+
+            if img.width() != enc_w || img.height() != enc_h {
+                img = img.resize_exact(enc_w, enc_h, FilterType::Lanczos3);
+            }
+            let rgb8 = img.to_rgb8();
+            let width = usize::try_from(rgb8.width()).unwrap();
+            let height = usize::try_from(rgb8.height()).unwrap();
+            let (enc, _w, _h) = encoders_by_topic.get_mut(&topic).unwrap();
+            let yuv = YUVBuffer::with_rgb(width, height, &rgb8);
+            let bitstream = enc.encode(&yuv).unwrap();
+            out_msg.format = "h264".to_string();
+            out_msg.data = bitstream.to_vec();
+        }
+
+        let out_bytes: Vec<u8> = out_msg.write_to_bytes().unwrap();
         let channel = topic_channels.entry(topic.clone()).or_insert_with_key(|key| {
             let new_channel = mcap::Channel {
                 schema: Some(Arc::new(compressed_video_schema.to_owned())),
@@ -269,7 +367,6 @@ fn read_it() -> Result<()> {
 
             return new_channel;
         });
-
         let message = mcap::Message {
             channel: Arc::new(channel.to_owned()),
             data: Cow::from(out_bytes),
@@ -277,7 +374,6 @@ fn read_it() -> Result<()> {
             publish_time: full_message.publish_time,
             sequence: full_message.sequence,
         };
-
         if out_msg.data.len() > 0 { video_mcap.write(&message).unwrap(); }
     }
 
